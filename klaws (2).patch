@@ -1,0 +1,643 @@
+diff --git a/android/app/build.gradle.kts b/android/app/build.gradle.kts
+index af6ab82..6fe34e5 100644
+--- a/android/app/build.gradle.kts
++++ b/android/app/build.gradle.kts
+@@ -38,7 +38,7 @@ android {
+     buildTypes {
+         debug {
+             applicationIdSuffix = ".debug"
+-            resValue("string", "app_short_name", "AB DM - Debug")
++            resValue("string", "app_short_name", "klaws")
+         }
+     }
+     buildFeatures {
+diff --git a/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/AdBlocker.kt b/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/AdBlocker.kt
+new file mode 100644
+index 0000000..0d2833f
+--- /dev/null
++++ b/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/AdBlocker.kt
+@@ -0,0 +1,47 @@
++package com.abdownloadmanager.android.pages.browser
++
++import android.net.Uri
++
++object AdBlocker {
++    private val adHosts = listOf(
++        "doubleclick.net",
++        "googlesyndication.com",
++        "googleadservices.com",
++        "adservice.google.com",
++        "popads.net",
++        "popcash.net",
++        "propellerads.com",
++        "onclickalgo.com",
++        "adsterra.com",
++        "exoclick.com",
++        "juicyads.com",
++        "arabeskchteau.rest",
++        "nannieturrell.qpon",
++    )
++    private val adEndings = listOf(".qpon", ".rest", ".cfd", ".sbs")
++    private val videoTypes = listOf(".mp4", ".mkv", ".webm")
++    private val fileTypes = videoTypes + listOf(".apk", ".xapk", ".zip", ".rar", ".7z", ".mp3", ".pdf")
++
++    fun isWeb(uri: Uri) = uri.scheme == "http" || uri.scheme == "https"
++
++    fun isAd(uri: Uri): Boolean {
++        val host = uri.host?.lowercase() ?: return false
++        return adHosts.any { host == it || host.endsWith(".$it") } ||
++                adEndings.any { host.endsWith(it) }
++    }
++
++    fun sameSite(a: Uri, b: Uri): Boolean {
++        fun site(uri: Uri) = uri.host?.lowercase()?.split('.')?.takeLast(2)?.joinToString(".")
++        return site(a) == site(b)
++    }
++
++    fun isVideo(uri: Uri): Boolean {
++        val path = uri.path?.lowercase() ?: return false
++        return videoTypes.any { path.endsWith(it) }
++    }
++
++    fun isFile(uri: Uri): Boolean {
++        val path = uri.path?.lowercase() ?: return false
++        return fileTypes.any { path.endsWith(it) }
++    }
++}
+diff --git a/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/BrowserComponent.kt b/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/BrowserComponent.kt
+index 9c41c21..151daf7 100644
+--- a/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/BrowserComponent.kt
++++ b/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/BrowserComponent.kt
+@@ -70,6 +70,16 @@ class BrowserComponent(
+         ABDMTabs.createDefault()
+     )
+     val bookmarks = browserBookmarksStorage.bookmarksFlow
++
++    // last video link seen in each tab
++    val detectedMedia = MutableStateFlow<Map<ABDMBrowserTabId, String>>(emptyMap())
++    fun onMediaDetected(tabId: ABDMBrowserTabId, url: String) {
++        detectedMedia.update { it + (tabId to url) }
++    }
++
++    fun clearMedia(tabId: ABDMBrowserTabId) {
++        detectedMedia.update { it - tabId }
++    }
+     private val _mainMenu: MutableStateFlow<MenuItem.SubMenu?> = MutableStateFlow(null)
+     val mainMenu = _mainMenu.asStateFlow()
+     fun openMainMenu() {
+diff --git a/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/BrowserUi.kt b/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/BrowserUi.kt
+index 66b9acd..5b2c869 100644
+--- a/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/BrowserUi.kt
++++ b/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/BrowserUi.kt
+@@ -1,5 +1,10 @@
+ package com.abdownloadmanager.android.pages.browser
+ 
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.foundation.text.BasicText
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.text.TextStyle
++import androidx.compose.ui.unit.sp
+ import androidx.activity.compose.BackHandler
+ import androidx.compose.foundation.Image
+ import androidx.compose.foundation.background
+@@ -102,14 +107,14 @@ fun BrowserPage(
+             viewRegistry.getWebViewHolder(it)
+         }
+     }
+-    BackHandler(tabs.tabsSize > 1) {
+-        tab?.let {
+-            browserComponent.closeTab(tab.tabId)
++    BackHandler(tabs.tabsSize > 0) {
++        val webView = tabWebViewHolder?.webView
++        if (webView != null && webView.canGoBack()) {
++            webView.goBack()
++        } else {
++            tab?.let { browserComponent.closeTab(it.tabId) }
+         }
+     }
+-    BackHandler(tabWebViewHolder?.navigator?.canGoBack ?: false) {
+-        tabWebViewHolder?.webView?.goBack()
+-    }
+     LaunchedEffect(tabs) {
+         viewRegistry.onTabsUpdated(tabs)
+     }
+@@ -175,13 +180,37 @@ fun BrowserPage(
+         }
+     ) {
+         if (tabWebViewHolder != null) {
+-            ABDMWebView(
+-                modifier = Modifier
+-                    .fillMaxSize()
+-                    .background(myColors.background)
+-                    .padding(it.paddingValues),
+-                webViewHolder = tabWebViewHolder,
+-            )
++            val detectedMedia by browserComponent.detectedMedia.collectAsState()
++            Box(Modifier.fillMaxSize()) {
++                ABDMWebView(
++                    modifier = Modifier
++                        .fillMaxSize()
++                        .background(myColors.background)
++                        .padding(it.paddingValues),
++                    webViewHolder = tabWebViewHolder,
++                )
++                val media = tab?.let { current -> detectedMedia[current.tabId] }
++                if (media != null) {
++                    BasicText(
++                        text = "⬇ تحميل",
++                        style = TextStyle(color = Color.White, fontSize = 18.sp),
++                        modifier = Modifier
++                            .align(Alignment.BottomEnd)
++                            .padding(it.paddingValues)
++                            .padding(16.dp)
++                            .background(Color(0xFFE50914), RoundedCornerShape(24.dp))
++                            .clickable {
++                                browserComponent.downloadInterceptor.onDownloadStart(
++                                    url = media,
++                                    userAgent = tabWebViewHolder.webView?.settings?.userAgentString,
++                                    page = tabWebViewHolder.webView?.url,
++                                    tab = tabWebViewHolder.tab,
++                                )
++                            }
++                            .padding(horizontal = 24.dp, vertical = 12.dp),
++                    )
++                }
++            }
+         } else {
+             EmptyPage(
+                 Modifier
+diff --git a/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/WebViewHolder.kt b/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/WebViewHolder.kt
+index 7c82a55..9f9995c 100644
+--- a/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/WebViewHolder.kt
++++ b/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/browser/WebViewHolder.kt
+@@ -15,7 +15,7 @@ import com.abdownloadmanager.android.ui.widget.WebViewNavigator
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.launch
+-import java.util.UUID
++import java.io.ByteArrayInputStream
+ 
+ class WebViewRegistry(
+     private val scope: CoroutineScope,
+@@ -41,8 +41,8 @@ class WebViewRegistry(
+                 tab = tab,
+                 navigator = WebViewNavigator(scope),
+                 webView = null,
+-                client = ABDMWebViewClient(browserComponent.downloadInterceptor, scope),
+-                chromeClient = ABDMChromeClient(browserComponent, ::getWebViewHolder),
++                client = ABDMWebViewClient(browserComponent, tab.tabId, scope),
++                chromeClient = ABDMChromeClient(),
+                 webViewFactory = this,
+             )
+         })
+@@ -148,13 +148,20 @@ interface WebViewFactory {
+ }
+ 
+ class ABDMWebViewClient(
+-    private val requestInterceptor: DownloadInterceptor,
++    private val browserComponent: BrowserComponent,
++    private val tabId: ABDMBrowserTabId,
+     private val scope: CoroutineScope,
+ ) : AccompanistWebViewClient() {
+     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+         if (request != null) {
++            if (AdBlocker.isAd(request.url)) {
++                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
++            }
++            val mediaUrl = request.url.toString()
++            val isVideo = AdBlocker.isVideo(request.url)
+             scope.launch(Dispatchers.Main) {
+-                requestInterceptor.interceptRequest(
++                if (isVideo) browserComponent.onMediaDetected(tabId, mediaUrl)
++                browserComponent.downloadInterceptor.interceptRequest(
+                     ABDMWebRequest(
+                         url = request.url.toString(),
+                         headers = request.requestHeaders,
+@@ -173,6 +180,18 @@ class ABDMWebViewClient(
+ 
+         val url = request.url.toString()
+ 
++        if (request.isForMainFrame) {
++            if (AdBlocker.isAd(request.url)) return true
++            // block pages that jump to another site without a tap
++            val current = view.url?.let { Uri.parse(it) }
++            if (!request.hasGesture() && !request.isRedirect &&
++                current != null && AdBlocker.isWeb(current) && !AdBlocker.sameSite(current, request.url)
++            ) {
++                return true
++            }
++            browserComponent.clearMedia(tabId)
++        }
++
+         // Let WebView load normal web pages
+         if (url.startsWith("http://") || url.startsWith("https://")) {
+             return false
+@@ -213,10 +232,7 @@ class ABDMWebViewClient(
+     }
+ }
+ 
+-class ABDMChromeClient(
+-    private val browserComponent: BrowserComponent,
+-    private val createWebViewHolder: (tab: ABDMBrowserTab) -> WebViewHolder,
+-) : AccompanistWebChromeClient() {
++class ABDMChromeClient : AccompanistWebChromeClient() {
+     override fun onCreateWindow(
+         view: WebView?,
+         isDialog: Boolean,
+@@ -224,18 +240,19 @@ class ABDMChromeClient(
+         resultMsg: Message?
+     ): Boolean {
+         if (view == null) return false
+-        val transport = (resultMsg?.obj as? WebView.WebViewTransport) ?: return false
+-        val newTab = browserComponent.newTab(
+-            id = UUID.randomUUID().toString(),
+-            switch = true,
+-            url = null,
+-            openedBy = (view as? ABDMWebView)?.tabId
+-        )
+-        val newWebView = createWebViewHolder(newTab).activate(view.context)
+-        newWebView.openedBy = view.originalUrl ?: view.url
+-        transport.webView = newWebView
+-        resultMsg.sendToTarget()
+-        return true
++        // never open popup tabs; follow only real links to the same site or to a file
++        val hit = view.hitTestResult
++        val link = hit.extra
++        if (isUserGesture && link != null && hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE) {
++            val target = Uri.parse(link)
++            val current = view.url?.let { Uri.parse(it) }
++            if (!AdBlocker.isAd(target) && current != null &&
++                (AdBlocker.sameSite(current, target) || AdBlocker.isFile(target))
++            ) {
++                view.loadUrl(link)
++            }
++        }
++        return false
+     }
+ }
+ 
+diff --git a/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/singledownload/ProgressDownloadPage.kt b/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/singledownload/ProgressDownloadPage.kt
+index ff63486..725f3a6 100644
+--- a/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/singledownload/ProgressDownloadPage.kt
++++ b/android/app/src/main/kotlin/com/abdownloadmanager/android/pages/singledownload/ProgressDownloadPage.kt
+@@ -740,7 +740,7 @@ private fun RenderPart(part: UiPart, modifier: Modifier) {
+         is PartDownloadStatus.Canceled -> myColors.error
+         PartDownloadStatus.Completed -> myColors.info
+         PartDownloadStatus.IDLE -> myColors.info / 25
+-        PartDownloadStatus.ReceivingData -> myColors.success
++        PartDownloadStatus.ReceivingData -> myColors.primary
+         PartDownloadStatus.Connecting -> myColors.warning
+     }
+     Row(modifier) {
+diff --git a/android/app/src/main/res/drawable/ic_launcher_foreground.xml b/android/app/src/main/res/drawable/ic_launcher_foreground.xml
+index d55ab07..fdb265d 100644
+--- a/android/app/src/main/res/drawable/ic_launcher_foreground.xml
++++ b/android/app/src/main/res/drawable/ic_launcher_foreground.xml
+@@ -1,30 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
+ <vector xmlns:android="http://schemas.android.com/apk/res/android"
+-        xmlns:aapt="http://schemas.android.com/aapt"
+-        android:width="108dp"
+-        android:height="108dp"
+-        android:viewportWidth="512"
+-        android:viewportHeight="512">
+-    <group android:scaleX="0.5"
+-           android:scaleY="0.5"
+-           android:translateX="128"
+-           android:translateY="128">
+-        <path
+-                android:pathData="M76.81,256C104.57,256 126.2,279.34 136.82,304.98C143.26,320.51 152.68,334.62 164.57,346.51C176.46,358.4 190.57,367.82 206.1,374.26C221.63,380.69 238.27,384 255.08,384C271.89,384 288.53,380.69 304.06,374.26C319.59,367.82 333.7,358.4 345.59,346.51C357.48,334.62 366.9,320.51 373.34,304.98C383.96,279.34 405.58,256 433.34,256H512C512,289.62 505.38,322.91 492.51,353.97C479.65,385.03 460.79,413.25 437.02,437.02C413.25,460.79 385.03,479.65 353.97,492.51C322.91,505.38 289.62,512 256,512C222.38,512 189.09,505.38 158.03,492.51C126.97,479.65 98.75,460.79 74.98,437.02C51.21,413.25 32.35,385.03 19.49,353.97C6.62,322.91 0,289.62 0,256H76.81ZM277.76,0C282.77,0 286.83,4.26 286.83,9.51V190.29C286.83,195.55 290.89,199.81 295.89,199.81H310.92C318.29,199.81 322.58,208.56 318.3,214.85L263.38,295.54C259.76,300.85 252.24,300.85 248.62,295.54L193.71,214.85C189.42,208.56 193.71,199.81 201.08,199.81H216.1C221.11,199.81 225.17,195.55 225.17,190.29V9.51C225.17,4.26 229.23,0 234.24,0H277.76ZM50.44,139.02C53.65,130.7 62.88,126.61 71.04,129.89C79.2,133.18 83.2,142.59 79.99,150.91L69.06,179.18C65.84,187.5 56.62,191.59 48.46,188.31C40.3,185.02 36.29,175.61 39.51,167.29L50.44,139.02ZM443.52,129.89C451.68,126.61 460.91,130.7 464.12,139.02L475.05,167.29C478.27,175.61 474.26,185.02 466.1,188.31C457.94,191.59 448.72,187.5 445.5,179.18L434.57,150.91C431.36,142.59 435.36,133.18 443.52,129.89ZM148.94,36.76C155.83,31.22 165.82,32.42 171.25,39.45C176.68,46.47 175.51,56.66 168.62,62.2L145.24,81.03C138.36,86.57 128.37,85.37 122.94,78.35C117.5,71.32 118.68,61.13 125.57,55.59L148.94,36.76ZM343.31,39.45C348.74,32.42 358.73,31.22 365.62,36.76L388.99,55.59C395.88,61.13 397.06,71.32 391.62,78.35C386.19,85.37 376.2,86.57 369.31,81.03L345.94,62.2C339.05,56.66 337.88,46.47 343.31,39.45Z">
+-            <aapt:attr name="android:fillColor">
+-                <gradient
+-                        android:startX="533.99"
+-                        android:startY="245.48"
+-                        android:endX="-17.93"
+-                        android:endY="245.48"
+-                        android:type="linear">
+-                    <item android:offset="0" android:color="#FFC631FF"/>
+-                    <item android:offset="1" android:color="#FF4DC4FE"/>
+-                </gradient>
+-            </aapt:attr>
+-        </path>
+-        <path
+-                android:pathData="M437.02,437.02C389.01,485.03 323.89,512 256,512C188.1,512 122.99,485.03 74.98,437.02L88.47,423.53C108,404 139.47,404.74 163.46,418.41C191.41,434.34 223.26,442.92 256,442.92C288.73,442.92 320.58,434.34 348.54,418.41C372.53,404.74 404,404 423.53,423.53L437.02,437.02Z"
+-                android:fillColor="#000000"
+-                android:fillAlpha="0.25"/>
+-    </group>
++    android:width="108dp" android:height="108dp"
++    android:viewportWidth="108" android:viewportHeight="108">
++    <path android:fillColor="#FFFFFF" android:pathData="M46,28h16v24h11L54,72L35,52h11z"/>
++    <path android:fillColor="#FFFFFF" android:pathData="M30,66h7v10h34V66h7v17H30z"/>
+ </vector>
+diff --git a/android/app/src/main/res/drawable/ic_launcher_monochrome.xml b/android/app/src/main/res/drawable/ic_launcher_monochrome.xml
+index 6108292..fdb265d 100644
+--- a/android/app/src/main/res/drawable/ic_launcher_monochrome.xml
++++ b/android/app/src/main/res/drawable/ic_launcher_monochrome.xml
+@@ -1,14 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
+ <vector xmlns:android="http://schemas.android.com/apk/res/android"
+-        android:width="108dp"
+-        android:height="108dp"
+-        android:viewportWidth="512"
+-        android:viewportHeight="512">
+-    <group android:scaleX="0.5"
+-           android:scaleY="0.5"
+-           android:translateX="128"
+-           android:translateY="128">
+-        <path
+-                android:pathData="M76.81,256C104.57,256 126.2,279.34 136.82,304.98C143.26,320.51 152.68,334.62 164.57,346.51C176.46,358.4 190.57,367.82 206.1,374.26C221.63,380.69 238.27,384 255.08,384C271.89,384 288.53,380.69 304.06,374.26C319.59,367.82 333.7,358.4 345.59,346.51C357.48,334.62 366.9,320.51 373.34,304.98C383.96,279.34 405.58,256 433.34,256H512C512,289.62 505.38,322.91 492.51,353.97C479.65,385.03 460.79,413.25 437.02,437.02C413.25,460.79 385.03,479.65 353.97,492.51C322.91,505.38 289.62,512 256,512C222.38,512 189.09,505.38 158.03,492.51C126.97,479.65 98.75,460.79 74.98,437.02C51.21,413.25 32.35,385.03 19.49,353.97C6.62,322.91 0,289.62 0,256H76.81ZM277.76,0C282.77,0 286.83,4.26 286.83,9.51V190.29C286.83,195.55 290.89,199.81 295.89,199.81H310.92C318.29,199.81 322.58,208.56 318.3,214.85L263.38,295.54C259.76,300.85 252.24,300.85 248.62,295.54L193.71,214.85C189.42,208.56 193.71,199.81 201.08,199.81H216.1C221.11,199.81 225.17,195.55 225.17,190.29V9.51C225.17,4.26 229.23,0 234.24,0H277.76ZM50.44,139.02C53.65,130.7 62.88,126.61 71.04,129.89C79.2,133.18 83.2,142.59 79.99,150.91L69.06,179.18C65.84,187.5 56.62,191.59 48.46,188.31C40.3,185.02 36.29,175.61 39.51,167.29L50.44,139.02ZM443.52,129.89C451.68,126.61 460.91,130.7 464.12,139.02L475.05,167.29C478.27,175.61 474.26,185.02 466.1,188.31C457.94,191.59 448.72,187.5 445.5,179.18L434.57,150.91C431.36,142.59 435.36,133.18 443.52,129.89ZM148.94,36.76C155.83,31.22 165.82,32.42 171.25,39.45C176.68,46.47 175.51,56.66 168.62,62.2L145.24,81.03C138.36,86.57 128.37,85.37 122.94,78.35C117.5,71.32 118.68,61.13 125.57,55.59L148.94,36.76ZM343.31,39.45C348.74,32.42 358.73,31.22 365.62,36.76L388.99,55.59C395.88,61.13 397.06,71.32 391.62,78.35C386.19,85.37 376.2,86.57 369.31,81.03L345.94,62.2C339.05,56.66 337.88,46.47 343.31,39.45Z"
+-                android:fillColor="#ffffff"/>
+-    </group>
++    android:width="108dp" android:height="108dp"
++    android:viewportWidth="108" android:viewportHeight="108">
++    <path android:fillColor="#FFFFFF" android:pathData="M46,28h16v24h11L54,72L35,52h11z"/>
++    <path android:fillColor="#FFFFFF" android:pathData="M30,66h7v10h34V66h7v17H30z"/>
+ </vector>
+diff --git a/android/app/src/main/res/drawable/ic_monochrome.xml b/android/app/src/main/res/drawable/ic_monochrome.xml
+index ddd0e8a..fdb265d 100644
+--- a/android/app/src/main/res/drawable/ic_monochrome.xml
++++ b/android/app/src/main/res/drawable/ic_monochrome.xml
+@@ -1,9 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
+ <vector xmlns:android="http://schemas.android.com/apk/res/android"
+-        android:width="128dp"
+-        android:height="128dp"
+-        android:viewportWidth="512"
+-        android:viewportHeight="512">
+-    <path
+-            android:pathData="M76.81,256C104.57,256 126.2,279.34 136.82,304.98C143.26,320.51 152.68,334.62 164.57,346.51C176.46,358.4 190.57,367.82 206.1,374.26C221.63,380.69 238.27,384 255.08,384C271.89,384 288.53,380.69 304.06,374.26C319.59,367.82 333.7,358.4 345.59,346.51C357.48,334.62 366.9,320.51 373.34,304.98C383.96,279.34 405.58,256 433.34,256H512C512,289.62 505.38,322.91 492.51,353.97C479.65,385.03 460.79,413.25 437.02,437.02C413.25,460.79 385.03,479.65 353.97,492.51C322.91,505.38 289.62,512 256,512C222.38,512 189.09,505.38 158.03,492.51C126.97,479.65 98.75,460.79 74.98,437.02C51.21,413.25 32.35,385.03 19.49,353.97C6.62,322.91 0,289.62 0,256H76.81ZM277.76,0C282.77,0 286.83,4.26 286.83,9.51V190.29C286.83,195.55 290.89,199.81 295.89,199.81H310.92C318.29,199.81 322.58,208.56 318.3,214.85L263.38,295.54C259.76,300.85 252.24,300.85 248.62,295.54L193.71,214.85C189.42,208.56 193.71,199.81 201.08,199.81H216.1C221.11,199.81 225.17,195.55 225.17,190.29V9.51C225.17,4.26 229.23,0 234.24,0H277.76ZM50.44,139.02C53.65,130.7 62.88,126.61 71.04,129.89C79.2,133.18 83.2,142.59 79.99,150.91L69.06,179.18C65.84,187.5 56.62,191.59 48.46,188.31C40.3,185.02 36.29,175.61 39.51,167.29L50.44,139.02ZM443.52,129.89C451.68,126.61 460.91,130.7 464.12,139.02L475.05,167.29C478.27,175.61 474.26,185.02 466.1,188.31C457.94,191.59 448.72,187.5 445.5,179.18L434.57,150.91C431.36,142.59 435.36,133.18 443.52,129.89ZM148.94,36.76C155.83,31.22 165.82,32.42 171.25,39.45C176.68,46.47 175.51,56.66 168.62,62.2L145.24,81.03C138.36,86.57 128.37,85.37 122.94,78.35C117.5,71.32 118.68,61.13 125.57,55.59L148.94,36.76ZM343.31,39.45C348.74,32.42 358.73,31.22 365.62,36.76L388.99,55.59C395.88,61.13 397.06,71.32 391.62,78.35C386.19,85.37 376.2,86.57 369.31,81.03L345.94,62.2C339.05,56.66 337.88,46.47 343.31,39.45Z"
+-            android:fillColor="#ffffff"/>
++    android:width="108dp" android:height="108dp"
++    android:viewportWidth="108" android:viewportHeight="108">
++    <path android:fillColor="#FFFFFF" android:pathData="M46,28h16v24h11L54,72L35,52h11z"/>
++    <path android:fillColor="#FFFFFF" android:pathData="M30,66h7v10h34V66h7v17H30z"/>
+ </vector>
+diff --git a/android/app/src/main/res/values/ic_launcher_background.xml b/android/app/src/main/res/values/ic_launcher_background.xml
+index 62425dd..3cabbe5 100644
+--- a/android/app/src/main/res/values/ic_launcher_background.xml
++++ b/android/app/src/main/res/values/ic_launcher_background.xml
+@@ -1,4 +1,4 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <color name="ic_launcher_background">#2E2135</color>
++    <color name="ic_launcher_background">#C8000A</color>
+ </resources>
+\ No newline at end of file
+diff --git a/android/app/src/main/res/values/strings.xml b/android/app/src/main/res/values/strings.xml
+index b1b2bbb..b656b6b 100644
+--- a/android/app/src/main/res/values/strings.xml
++++ b/android/app/src/main/res/values/strings.xml
+@@ -1,5 +1,5 @@
+ <resources>
+-    <string name="app_name">AB Download Manager</string>
+-    <string name="app_short_name">AB DM</string>
+-    <string name="app_browser">AB DM Browser</string>
++    <string name="app_name">Téléchargement klaws</string>
++    <string name="app_short_name">klaws</string>
++    <string name="app_browser">klaws Browser</string>
+ </resources>
+diff --git a/buildSrc/src/main/kotlin/buildlogic/versioning/VersionUtil.kt b/buildSrc/src/main/kotlin/buildlogic/versioning/VersionUtil.kt
+index b2181c5..e7d9563 100644
+--- a/buildSrc/src/main/kotlin/buildlogic/versioning/VersionUtil.kt
++++ b/buildSrc/src/main/kotlin/buildlogic/versioning/VersionUtil.kt
+@@ -26,7 +26,7 @@ fun Project.getAppName(): String {
+ }
+ 
+ fun Project.getPrettifiedAppName(): String {
+-    return "AB Download Manager"
++    return "Téléchargement klaws"
+ }
+ 
+ fun Project.getAppDataDirName(): String {
+@@ -34,7 +34,7 @@ fun Project.getAppDataDirName(): String {
+ }
+ 
+ fun Project.getApplicationPackageName(): String {
+-    return "com.abdownloadmanager"
++    return "com.klaws.telechargement"
+ }
+ 
+ fun Project.getAppDeeplinkSchema(): String {
+diff --git a/shared/app/src/commonMain/kotlin/com/abdownloadmanager/shared/storage/appsettings/DefaultAppSettings.kt b/shared/app/src/commonMain/kotlin/com/abdownloadmanager/shared/storage/appsettings/DefaultAppSettings.kt
+index e59c2c6..10a14d8 100644
+--- a/shared/app/src/commonMain/kotlin/com/abdownloadmanager/shared/storage/appsettings/DefaultAppSettings.kt
++++ b/shared/app/src/commonMain/kotlin/com/abdownloadmanager/shared/storage/appsettings/DefaultAppSettings.kt
+@@ -37,7 +37,7 @@ abstract class DefaultAppSettings {
+     open val errorNotificationSound: String get() = ""
+     open val defaultDownloadFolder: String
+         get() = PlatformDownloadLocationProvider.instance.getDownloadLocation()
+-            .resolve("ABDM").canonicalFile.absolutePath
++            .resolve("Téléchargement klaws").canonicalFile.absolutePath
+     open val apiEnabled: Boolean get() = true
+     open val apiPort: Int get() = 15151
+     open val apiAuthEnabled: Boolean get() = false
+diff --git a/shared/app/src/commonMain/kotlin/com/abdownloadmanager/shared/ui/theme/DefaultThemes.kt b/shared/app/src/commonMain/kotlin/com/abdownloadmanager/shared/ui/theme/DefaultThemes.kt
+index 0fc1ca9..c88b083 100644
+--- a/shared/app/src/commonMain/kotlin/com/abdownloadmanager/shared/ui/theme/DefaultThemes.kt
++++ b/shared/app/src/commonMain/kotlin/com/abdownloadmanager/shared/ui/theme/DefaultThemes.kt
+@@ -7,11 +7,11 @@ object DefaultThemes {
+     val dark = MyColors(
+         id = "dark",
+         name = "Dark",
+-        primary = Color(0xFF4791BF),
+-        primaryVariant = Color(0xFF60A6D9),
+-        onPrimary = Color(0xFFEFF2F6),
+-        secondary = Color(0xFFB85DFF),
+-        secondaryVariant = Color(0xFFD1A6FF),
++        primary = Color(0xFFE50914),
++        primaryVariant = Color(0xFFFF3B45),
++        onPrimary = Color(0xFFFFFFFF),
++        secondary = Color(0xFFFF4D4D),
++        secondaryVariant = Color(0xFFFF7A7A),
+         onSecondary = Color(0xFFEFF2F6),
+         background = Color(0xFF1E1F22),
+         onBackground = Color(0xFFD6D6D6),
+@@ -23,19 +23,19 @@ object DefaultThemes {
+         onSuccess = Color(0xFFE5E5E5),
+         warning = Color(0xFFF6C244),
+         onWarning = Color(0xFF1E1E1E),
+-        info = Color(0xFF40A9F3),
+-        onInfo = Color(0xFF1E1E1E),
++        info = Color(0xFFFF2D2D),
++        onInfo = Color(0xFFFFFFFF),
+         isLight = false
+     )
+ 
+     val light = MyColors(
+         id = "light",
+         name = "Light",
+-        primary = Color(0xFF4791BF),
+-        primaryVariant = Color(0xFF3576A1),
++        primary = Color(0xFFE50914),
++        primaryVariant = Color(0xFFFF3B45),
+         onPrimary = Color(0xFFFFFFFF),
+-        secondary = Color(0xFFB85DFF),
+-        secondaryVariant = Color(0xFF9700FF),
++        secondary = Color(0xFFFF4D4D),
++        secondaryVariant = Color(0xFFFF7A7A),
+         onSecondary = Color(0xFFFFFFFF),
+         background = Color(0xFFFFFFFF),
+         onBackground = Color(0xFF232323),
+@@ -47,17 +47,17 @@ object DefaultThemes {
+         onSuccess = Color(0xFFFFFFFF),
+         warning = Color(0xFFF6C244),
+         onWarning = Color(0xFF232323),
+-        info = Color(0xFF40A9F3),
+-        onInfo = Color(0xFF232323),
++        info = Color(0xFFFF2D2D),
++        onInfo = Color(0xFFFFFFFF),
+         isLight = true
+     )
+ 
+     val obsidian = MyColors(
+         id = "obsidian",
+         name = "Obsidian",
+-        primary = Color(0xFF4791BF),
+-        onPrimary = Color.White,
+-        secondary = Color(0xFFB85DFF),
++        primary = Color(0xFFE50914),
++        onPrimary = Color(0xFFFFFFFF),
++        secondary = Color(0xFFFF4D4D),
+         onSecondary = Color.White,
+         background = Color(0xFF16161E),
+         onBackground = Color(0xFFBBBBBB),
+@@ -69,7 +69,7 @@ object DefaultThemes {
+         onSuccess = Color.White,
+         warning = Color(0xFFffbe56),
+         onWarning = Color.White,
+-        info = Color(0xFF2f77d4),
++        info = Color(0xFFFF2D2D),
+         onInfo = Color.White,
+         isLight = false,
+     )
+@@ -77,11 +77,11 @@ object DefaultThemes {
+     val deepOcean = MyColors(
+         id = "deep_ocean",
+         name = "Deep Ocean",
+-        primary = Color(0xFF4791BF),
+-        primaryVariant = Color(0xFF60A6D9),
+-        onPrimary = Color(0xFFEFF2F6),
+-        secondary = Color(0xFFB85DFF),
+-        secondaryVariant = Color(0xFFD1A6FF),
++        primary = Color(0xFFE50914),
++        primaryVariant = Color(0xFFFF3B45),
++        onPrimary = Color(0xFFFFFFFF),
++        secondary = Color(0xFFFF4D4D),
++        secondaryVariant = Color(0xFFFF7A7A),
+         onSecondary = Color(0xFFEFF2F6),
+         background = Color(0xFF17212B),
+         onBackground = Color(0xFFE5EAF2),
+@@ -93,8 +93,8 @@ object DefaultThemes {
+         onSuccess = Color(0xFFE5E5E5),
+         warning = Color(0xFFF6C244),
+         onWarning = Color(0xFF232323),
+-        info = Color(0xFF40A9F3),
+-        onInfo = Color(0xFF232323),
++        info = Color(0xFFFF2D2D),
++        onInfo = Color(0xFFFFFFFF),
+         isLight = false
+     )
+ 
+@@ -102,9 +102,9 @@ object DefaultThemes {
+         id = "twilight",
+         name = "Twilight",
+ 
+-        primary = Color(0xFF4791BF),
+-        onPrimary = Color.White,
+-        secondary = Color(0xFFB85DFF),
++        primary = Color(0xFFE50914),
++        onPrimary = Color(0xFFFFFFFF),
++        secondary = Color(0xFFFF4D4D),
+         onSecondary = Color.White,
+ 
+         background = Color(0xFF13111C),
+@@ -119,19 +119,19 @@ object DefaultThemes {
+         onSuccess = Color(0xFF003320),
+         warning = Color(0xFFFFB74D),
+         onWarning = Color(0xFF4D2A00),
+-        info = Color(0xFF29B6F6),
+-        onInfo = Color(0xFF00334D),
++        info = Color(0xFFFF2D2D),
++        onInfo = Color(0xFFFFFFFF),
+         isLight = false
+     )
+ 
+     val black = MyColors(
+         id = "black",
+         name = "Black",
+-        primary = Color(0xFF4791BF),
+-        primaryVariant = Color(0xFF60A6D9),
+-        onPrimary = Color(0xFFEFF2F6),
+-        secondary = Color(0xFFB85DFF),
+-        secondaryVariant = Color(0xFFD1A6FF),
++        primary = Color(0xFFE50914),
++        primaryVariant = Color(0xFFFF3B45),
++        onPrimary = Color(0xFFFFFFFF),
++        secondary = Color(0xFFFF4D4D),
++        secondaryVariant = Color(0xFFFF7A7A),
+         onSecondary = Color(0xFFEFF2F6),
+         background = Color(0xFF000000),
+         onBackground = Color(0xFFEFEFEF),
+@@ -143,19 +143,19 @@ object DefaultThemes {
+         onSuccess = Color(0xFFFFFFFF),
+         warning = Color(0xFFF6C244),
+         onWarning = Color(0xFF000000),
+-        info = Color(0xFF40A9F3),
+-        onInfo = Color(0xFF000000),
++        info = Color(0xFFFF2D2D),
++        onInfo = Color(0xFFFFFFFF),
+         isLight = false
+     )
+ 
+     val lightGray = MyColors(
+         id = "light_gray",
+         name = "Light Gray",
+-        primary = Color(0xFF4791BF),
+-        primaryVariant = Color(0xFF60A6D9),
+-        onPrimary = Color(0xFF20303A),
+-        secondary = Color(0xFFB85DFF),
+-        secondaryVariant = Color(0xFFD1A6FF),
++        primary = Color(0xFFE50914),
++        primaryVariant = Color(0xFFFF3B45),
++        onPrimary = Color(0xFFFFFFFF),
++        secondary = Color(0xFFFF4D4D),
++        secondaryVariant = Color(0xFFFF7A7A),
+         onSecondary = Color(0xFF20303A),
+         background = Color(0xFFF0F0F0),
+         onBackground = Color(0xFF232323),
+@@ -167,8 +167,8 @@ object DefaultThemes {
+         onSuccess = Color(0xFFFFFFFF),
+         warning = Color(0xFFF6C244),
+         onWarning = Color(0xFF232323),
+-        info = Color(0xFF40A9F3),
+-        onInfo = Color(0xFF232323),
++        info = Color(0xFFFF2D2D),
++        onInfo = Color(0xFFFFFFFF),
+         isLight = true
+     )
+ 
+diff --git a/shared/app/src/commonMain/kotlin/com/abdownloadmanager/shared/util/category/DefaultCategories.kt b/shared/app/src/commonMain/kotlin/com/abdownloadmanager/shared/util/category/DefaultCategories.kt
+index be7ec5e..3aa5cc0 100644
+--- a/shared/app/src/commonMain/kotlin/com/abdownloadmanager/shared/util/category/DefaultCategories.kt
++++ b/shared/app/src/commonMain/kotlin/com/abdownloadmanager/shared/util/category/DefaultCategories.kt
+@@ -145,7 +145,20 @@ class DefaultCategories(
+                 "pages",
+             ),
+         )
++        val games = Category(
++            id = 6,
++            name = "Games",
++            path = relative("Games"),
++            icon = icons.applicationFile.toUri(),
++            acceptedFileTypes = listOf(
++                "xapk",
++                "apks",
++                "apkm",
++                "obb",
++            ),
++        )
+         return listOf(
++            games,
+             compressed,
+             programs,
+             videos,
